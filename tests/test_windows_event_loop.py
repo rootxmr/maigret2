@@ -34,3 +34,14 @@ def test_import_keeps_the_proactor_loop_with_a_current_aiodns():
         pytest.skip('installed aiodns still needs a selector loop')
     policy = asyncio.get_event_loop_policy()
     assert not isinstance(policy, asyncio.WindowsSelectorEventLoopPolicy)
+
+
+def test_progressbar_falls_back_to_ascii_where_blocks_cannot_be_shown():
+    """A redirected stdout on Windows is cp1252: the block-character bar
+    crashed the run there, so it must switch to the ASCII theme."""
+    import io
+
+    cp1252 = io.TextIOWrapper(io.BytesIO(), encoding='cp1252')
+    utf8 = io.TextIOWrapper(io.BytesIO(), encoding='utf-8')
+    assert checking.progressbar_style(cp1252) == {'bar': 'classic', 'spinner': 'classic'}
+    assert checking.progressbar_style(utf8) == {}

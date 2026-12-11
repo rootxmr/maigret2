@@ -1,6 +1,7 @@
 # Standard library imports
 import ast
 import asyncio
+import contextlib
 import logging
 import math
 import os
@@ -9,7 +10,7 @@ import re
 import ssl
 import sys
 from http.cookiejar import MozillaCookieJar
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from unittest.mock import Mock
 from urllib.parse import quote, urlparse
 
@@ -390,6 +391,22 @@ class ProxiedAiohttpChecker(SimpleAiohttpChecker):
     pass
 
 
+def progressbar_style(stream=None) -> Dict[str, str]:
+    """alive_bar styling the output stream can actually display.
+
+    The default bar and spinner draw block characters. A redirected stdout
+    on Windows is cp1252, which has none of them: the bar's render thread
+    died (freezing the bar mid-scan) and closing the bar then crashed the
+    whole run. Such streams get the plain-ASCII theme instead.
+    """
+    stream = stream or sys.stdout
+    try:
+        '█▁▃▅▇'.encode(getattr(stream, 'encoding', None) or 'ascii')
+    except (UnicodeEncodeError, LookupError):
+        return {'bar': 'classic', 'spinner': 'classic'}
+    return {}
+
+
 def _aiodns_needs_selector_loop() -> bool:
     """Whether the installed aiodns refuses Windows' default Proactor loop.
 
@@ -588,6 +605,10 @@ class CloudflareWebgateChecker(CheckerBase):
         self._session_prefix = (
             f"{config.get('session_prefix', self.SESSION_PREFIX_DEFAULT)}-{os.getpid()}"
         )
+        # Set by maigret() for each search: the sessions to close when it
+        # ends, and a cap on simultaneous solves (see prepare_webgate_run).
+        self._sessions: Optional[Set[Tuple[str, str]]] = config.get('_sessions')
+        self._semaphore: Optional[asyncio.Semaphore] = config.get('_semaphore')
         self.url = None
         self.headers = None
         self.allow_redirects = True
@@ -633,6 +654,10 @@ class CloudflareWebgateChecker(CheckerBase):
         return sum(cls.module_timeout(m, timeout) for m in config.get('modules', []))
 
     async def check(self) -> Tuple[Optional[str], int, Optional[CheckError]]:
+        async with self._semaphore or contextlib.nullcontext():
+            return await self._check_modules()
+
+    async def _check_modules(self) -> Tuple[Optional[str], int, Optional[CheckError]]:
         attempts: List[str] = []
         last_error: Optional[CheckError] = None
         for module in self._modules:
@@ -720,6 +745,10 @@ class CloudflareWebgateChecker(CheckerBase):
             )
 
         timeout = self.module_timeout(module, self.timeout)
+        if self._sessions is not None:
+            # FlareSolverr creates a named session on first use and keeps its
+            # Chrome running until told otherwise.
+            self._sessions.add((endpoint, self.session_id))
 
         try:
             async with ClientSession() as session:
@@ -1091,6 +1120,47 @@ def format_payload(value: Any, username: str) -> Any:
     if isinstance(value, list):
         return [format_payload(v, username) for v in value]
     return value
+
+
+WEBGATE_MAX_CONCURRENCY_DEFAULT = 4
+# Longest any protected site may wait for its turn plus its own solve.
+WEBGATE_BUDGET_CAP = 600.0
+
+
+def prepare_webgate_run(cf_bypass):
+    """Per-search copy of the webgate config with its own session registry
+    and concurrency cap; None when the bypass is off."""
+    if not cf_bypass:
+        return cf_bypass
+    limit = max(int(cf_bypass.get('max_concurrency', WEBGATE_MAX_CONCURRENCY_DEFAULT)), 1)
+    return {**cf_bypass, '_sessions': set(), '_semaphore': asyncio.Semaphore(limit),
+            '_limit': limit}
+
+
+async def close_webgate_sessions(cf_bypass, logger) -> None:
+    """Destroy the FlareSolverr sessions a search opened.
+
+    Each session is a Chrome instance per site that FlareSolverr keeps alive
+    until destroyed; never closing them left hundreds of Chrome processes
+    running after a scan and eventually made the solver stop answering.
+    """
+    sessions = (cf_bypass or {}).get('_sessions')
+    if not sessions:
+        return
+    try:
+        async with ClientSession() as session:
+            for endpoint, session_id in sorted(sessions):
+                try:
+                    async with session.post(
+                        endpoint,
+                        json={"cmd": "sessions.destroy", "session": session_id},
+                        timeout=15,
+                    ) as resp:
+                        await resp.read()
+                except Exception as e:
+                    logger.debug(f"Could not close webgate session {session_id}: {e}")
+    finally:
+        sessions.clear()
 
 
 def site_needs_webgate(site: MaigretSite, cf_bypass) -> bool:
@@ -1522,6 +1592,18 @@ async def maigret(
         **kwargs,
     )
 
+    cloudflare_bypass = prepare_webgate_run(cloudflare_bypass)
+    webgate_budget = 0.0
+    if cloudflare_bypass:
+        # Solves run at most `_limit` at a time, so the last protected site
+        # may wait for all the others before its own solve starts.
+        queued = sum(1 for s in site_dict.values() if site_needs_webgate(s, cloudflare_bypass))
+        rounds = max(math.ceil(queued / cloudflare_bypass['_limit']), 1)
+        webgate_budget = min(
+            CloudflareWebgateChecker.max_duration(cloudflare_bypass, timeout) * rounds,
+            WEBGATE_BUDGET_CAP,
+        ) + 0.5
+
     # make options objects for all the requests
     options: Dict[str, Any] = {}
     options["cookies"] = cookie_jar
@@ -1551,87 +1633,90 @@ async def maigret(
 
     sites = list(site_dict.keys())
 
-    attempts = retries + 1
-    while attempts:
-        tasks_dict = {}
+    try:
+        attempts = retries + 1
+        while attempts:
+            tasks_dict = {}
 
-        for sitename, site in site_dict.items():
-            if sitename not in sites:
-                continue
-            default_result: SiteResult = {
-                'site': site,
-                'status': MaigretCheckResult(
-                    username,
-                    sitename,
-                    '',
-                    MaigretCheckStatus.UNKNOWN,
-                    error=CheckError('Request failed'),
-                ),
-            }
-            task_kwargs = {
-                'default': (sitename, default_result),
-                'result_container': default_result,
-                'retry': retries - attempts + 1,
-                'keywords': keywords,
-            }
-            if site_needs_webgate(site, cloudflare_bypass):
-                # A solver may take far longer than --timeout (FlareSolverr
-                # allows 60s by default); cutting it off at the usual
-                # deadline reported every slow solve as a failed request.
-                task_kwargs['executor_timeout'] = (
-                    CloudflareWebgateChecker.max_duration(cloudflare_bypass, timeout)
-                    + 0.5
+            for sitename, site in site_dict.items():
+                if sitename not in sites:
+                    continue
+                default_result: SiteResult = {
+                    'site': site,
+                    'status': MaigretCheckResult(
+                        username,
+                        sitename,
+                        '',
+                        MaigretCheckStatus.UNKNOWN,
+                        error=CheckError('Request failed'),
+                    ),
+                }
+                task_kwargs = {
+                    'default': (sitename, default_result),
+                    'result_container': default_result,
+                    'retry': retries - attempts + 1,
+                    'keywords': keywords,
+                }
+                if site_needs_webgate(site, cloudflare_bypass):
+                    # A solver may take far longer than --timeout (FlareSolverr
+                    # allows 60s by default); cutting it off at the usual
+                    # deadline reported every slow solve as a failed request.
+                    task_kwargs['executor_timeout'] = webgate_budget
+                tasks_dict[sitename] = (
+                    check_site_for_username,
+                    [site, username, options, logger, query_notify],
+                    task_kwargs,
                 )
-            tasks_dict[sitename] = (
-                check_site_for_username,
-                [site, username, options, logger, query_notify],
-                task_kwargs,
-            )
 
-        cur_results = []
-        # ctrl_c=False is critical: alive_progress's default Ctrl+C handler
-        # silently absorbs the first SIGINT (it draws a "⚠" mark on the bar
-        # and keeps going), so the user has to press it twice. With
-        # ctrl_c=False the signal propagates immediately to asyncio, which
-        # cancels the main task — caught in maigret.maigret.main() as
-        # CancelledError so the search loop falls through to report
-        # generation. See issue: "ctrl+c needs two presses + traceback".
-        try:
-            with alive_bar(
-                len(tasks_dict), title="Searching", force_tty=True,
-                disable=no_progressbar, ctrl_c=False, enrich_print=False,
-            ) as progress:
-                async for result in executor.run(list(tasks_dict.values())):  # type: ignore[arg-type]
-                    cur_results.append(result)
-                    # `all_results` may be an output container supplied by
-                    # the caller — flush each completed site check into it
-                    # immediately, so partial progress survives a Ctrl+C
-                    # cancellation (issue #2688 follow-up). dict.update
-                    # accepts an iterable of (k, v) 2-tuples, which is what
-                    # the executor yields, so this is equivalent to the
-                    # post-loop update but visible to the caller mid-flight.
-                    all_results.update([result])
-                    progress()
-        except asyncio.CancelledError:
-            # Re-raise so the caller's `except CancelledError` runs. The
-            # partial `all_results` is already visible to the caller via the
-            # output_container kwarg.
-            query_notify.finish()
-            raise
+            cur_results = []
+            # ctrl_c=False is critical: alive_progress's default Ctrl+C handler
+            # silently absorbs the first SIGINT (it draws a "⚠" mark on the bar
+            # and keeps going), so the user has to press it twice. With
+            # ctrl_c=False the signal propagates immediately to asyncio, which
+            # cancels the main task — caught in maigret.maigret.main() as
+            # CancelledError so the search loop falls through to report
+            # generation. See issue: "ctrl+c needs two presses + traceback".
+            try:
+                with alive_bar(
+                    len(tasks_dict), title="Searching", force_tty=True,
+                    disable=no_progressbar, ctrl_c=False, enrich_print=False,
+                    **progressbar_style(),
+                ) as progress:
+                    async for result in executor.run(list(tasks_dict.values())):  # type: ignore[arg-type]
+                        cur_results.append(result)
+                        # `all_results` may be an output container supplied by
+                        # the caller — flush each completed site check into it
+                        # immediately, so partial progress survives a Ctrl+C
+                        # cancellation (issue #2688 follow-up). dict.update
+                        # accepts an iterable of (k, v) 2-tuples, which is what
+                        # the executor yields, so this is equivalent to the
+                        # post-loop update but visible to the caller mid-flight.
+                        all_results.update([result])
+                        progress()
+            except asyncio.CancelledError:
+                # Re-raise so the caller's `except CancelledError` runs. The
+                # partial `all_results` is already visible to the caller via the
+                # output_container kwarg.
+                query_notify.finish()
+                raise
 
-        all_results.update(cur_results)
+            all_results.update(cur_results)
 
-        # rerun for failed sites
-        sites = get_failed_sites(dict(cur_results))
-        attempts -= 1
+            # rerun for failed sites
+            sites = get_failed_sites(dict(cur_results))
+            attempts -= 1
 
-        if not sites:
-            break
+            if not sites:
+                break
 
-        if attempts:
-            query_notify.warning(
-                f'Restarting checks for {len(sites)} sites... ({attempts} attempts left)'
-            )
+            if attempts:
+                query_notify.warning(
+                    f'Restarting checks for {len(sites)} sites... ({attempts} attempts left)'
+                )
+
+    finally:
+        # Also on Ctrl+C: the solver's Chrome instances outlive the scan.
+        await close_webgate_sessions(cloudflare_bypass, logger)
 
     # notify caller that all queries are finished
     query_notify.finish()
@@ -1923,7 +2008,8 @@ async def self_check(
 
     if tasks:
         with alive_bar(len(tasks), title='Self-checking', force_tty=True,
-                       disable=no_progressbar, ctrl_c=False, enrich_print=False) as progress:
+                       disable=no_progressbar, ctrl_c=False, enrich_print=False,
+                       **progressbar_style()) as progress:
             for site_name, f in tasks:
                 try:
                     result = await f

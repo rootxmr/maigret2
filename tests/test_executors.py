@@ -9,6 +9,10 @@ from maigret.executors import AsyncioQueueGeneratorExecutor
 
 logger = logging.getLogger(__name__)
 
+# Windows' clock ticks every ~15.6ms, so a sleep can finish up to one tick
+# early when measured with time.time(); lower bounds allow for that.
+TIMER_SLACK = 0.02
+
 
 async def func(n):
     await asyncio.sleep(0.1 * (n % 3))
@@ -59,25 +63,25 @@ async def test_asyncio_queue_generator_executor():
     executor = AsyncioQueueGeneratorExecutor(logger=logger, in_parallel=2)
     results = [result async for result in executor.run(tasks)]  # type: ignore[arg-type]
     assert_completion_order(results, 2)
-    assert executor.execution_time > 0.5
+    assert executor.execution_time > 0.5 - TIMER_SLACK
     assert executor.execution_time < 1.3
 
     executor = AsyncioQueueGeneratorExecutor(logger=logger, in_parallel=3)
     results = [result async for result in executor.run(tasks)]  # type: ignore[arg-type]
     assert_completion_order(results, 3)
-    assert executor.execution_time > 0.4
+    assert executor.execution_time > 0.4 - TIMER_SLACK
     assert executor.execution_time < 1.2
 
     executor = AsyncioQueueGeneratorExecutor(logger=logger, in_parallel=5)
     results = [result async for result in executor.run(tasks)]  # type: ignore[arg-type]
     assert_completion_order(results, 5)
-    assert executor.execution_time > 0.3
+    assert executor.execution_time > 0.3 - TIMER_SLACK
     assert executor.execution_time < 1.1
 
     executor = AsyncioQueueGeneratorExecutor(logger=logger, in_parallel=10)
     results = [result async for result in executor.run(tasks)]  # type: ignore[arg-type]
     assert_completion_order(results, 10)
-    assert executor.execution_time > 0.2
+    assert executor.execution_time > 0.2 - TIMER_SLACK
     assert executor.execution_time < 1.0
 
 

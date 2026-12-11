@@ -17,6 +17,7 @@ from typing import Callable, List, Optional, Set
 
 from colorama import Fore, Style
 
+from . import flaresolverr
 from .__version__ import __version__
 
 TOOL_NAME = 'MAIGRET.2'
@@ -335,6 +336,8 @@ class Interface:
         self.runner = runner
         self.clear_screen = clear and self.p.color
         self.message = ''
+        self.solver = flaresolverr
+        self.solver_proc = None  # a FlareSolverr this interface started
 
     # -- output -------------------------------------------------------------
     def say(self, text: str = '') -> None:
@@ -606,6 +609,7 @@ class Interface:
                 + p.c(str(opts.retries if opts.retries is not None else 'default'), Fore.WHITE),
                 '',
                 p.c('  Tor needs a running Tor service (Tor Browser listens on 9150).', Style.DIM),
+                p.c('  Cloudflare bypass: ' + self.solver_status(), Style.DIM),
             ]
             choice = self.submenu('NETWORK & PROXY', rows)
             if choice in ('0', ''):
@@ -742,8 +746,70 @@ class Interface:
                  p.c('Run `maigret --help` for the complete list.', Style.DIM)]
         self.submenu('FLAG REFERENCE', rows)
 
+    def solver_status(self) -> str:
+        if self.solver_proc is not None and self.solver_proc.poll() is None:
+            return 'FlareSolverr running (started here)'
+        if self.solver.find_executable():
+            return 'FlareSolverr starts automatically when needed'
+        return 'FlareSolverr not found (set FLARESOLVERR_PATH)'
+
+    def _solver_url(self) -> str:
+        from .settings import Settings
+
+        settings = Settings()
+        try:
+            settings.load()
+        except Exception:
+            pass
+        return self.solver.solver_url(settings)
+
+    def ensure_solver(self) -> bool:
+        """Start the local FlareSolverr if it isn't running; True when ready."""
+        p, fs = self.p, self.solver
+        url = self._solver_url()
+        if fs.is_running(url):
+            return True
+        if not fs.is_local(url):
+            self.say(p.c(f'  The configured solver {url} is not reachable, and only a '
+                         'local one can be started from here.', Fore.YELLOW))
+            return False
+        executable = fs.find_executable()
+        if not executable:
+            self.say(p.c('  FlareSolverr is not installed where MAIGRET.2 looks for it. '
+                         'Set FLARESOLVERR_PATH to flaresolverr.exe.', Fore.YELLOW))
+            return False
+        self.say(p.c('  Starting FlareSolverr', Fore.CYAN) + p.c(' (first start takes ~10-30s)', Style.DIM))
+        self.solver_proc = fs.start(executable, url)
+
+        def tick():
+            self.out.write(p.c('.', Fore.CYAN))
+            self.out.flush()
+
+        self.out.write('  ')
+        ready = fs.wait_until_ready(url, self.solver_proc, on_tick=tick)
+        self.say()
+        if ready:
+            self.say('  ' + p.c(f'{p.tick} FlareSolverr ready', Style.BRIGHT, Fore.GREEN)
+                     + p.c(' (stopped again when you exit MAIGRET.2)', Style.DIM))
+            return True
+        self.say(p.c('  FlareSolverr did not start.', Fore.YELLOW))
+        fs.stop(self.solver_proc)
+        self.solver_proc = None
+        return False
+
+    def stop_solver(self) -> None:
+        if self.solver_proc is not None:
+            self.solver.stop(self.solver_proc)
+            self.solver_proc = None
+            self.say('  ' + self.p.c('Stopped the FlareSolverr started by MAIGRET.2.', Style.DIM))
+
     def launch(self, argv: List[str]) -> None:
         p = self.p
+        if '--cloudflare-bypass' in argv and not self.ensure_solver():
+            answer = self.ask('Run without the Cloudflare bypass? (y/N)', 'n').lower()
+            if answer not in ('y', 'yes'):
+                return
+            argv = [a for a in argv if a != '--cloudflare-bypass']
         rule = (p.box['h'] * (WIDTH - 2))
         self.say()
         self.say('  ' + p.gradient_line(rule, 0, 1))
@@ -767,6 +833,8 @@ class Interface:
             self.main_menu()
         except (Quit, KeyboardInterrupt):
             pass
+        finally:
+            self.stop_solver()
         self.say()
         self.say('  ' + self.p.c(f'{TOOL_NAME} out. Stay sharp.', Style.BRIGHT, Fore.MAGENTA))
         return 0
