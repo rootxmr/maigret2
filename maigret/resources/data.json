@@ -1173,7 +1173,8 @@
             "urlProbe": "https://calendly.com/api/booking/profiles/{username}",
             "usernameClaimed": "john",
             "usernameUnclaimed": "noonewouldeverusethis7",
-            "alexaRank": 145
+            "alexaRank": 145,
+            "regexCheck": "^[^\\.]+$"
         },
         "Etsy": {
             "disabled": true,
@@ -3913,7 +3914,8 @@
             "urlMain": "https://www.wikidot.com/",
             "url": "https://www.wikidot.com/user:info/{username}",
             "usernameClaimed": "blue",
-            "usernameUnclaimed": "noonewouldeverusethis7"
+            "usernameUnclaimed": "noonewouldeverusethis7",
+            "regexCheck": "^[a-zA-Z0-9]+(?:[_-][a-zA-Z0-9]+)*$"
         },
         "DEV Community": {
             "tags": [
@@ -50703,7 +50705,8 @@
             "presenseStrs": [
                 "type=\"application/atom"
             ],
-            "alexaRank": 81711
+            "alexaRank": 81711,
+            "regexCheck": "^[a-zA-Z0-9]+$"
         },
         "isuma.tv": {
             "urlMain": "https://isuma.tv",
@@ -152129,7 +152132,8 @@
             "tags": [
                 "gaming"
             ],
-            "alexaRank": 7537
+            "alexaRank": 7537,
+            "regexCheck": "^[^\\.]+$"
         },
         "cppreference.com": {
             "engine": "MediaWikiJson",

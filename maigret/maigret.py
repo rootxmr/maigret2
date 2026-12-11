@@ -60,11 +60,11 @@ from .report import (
     save_neo4j_report,
     save_markdown_report,
 )
-from .result import SiteResult
+from .result import MaigretCheckStatus, SiteResult
 from .activation import load_activation_cache, save_activation_cache
 from .sites import MaigretDatabase
 from .submit import Submitter
-from .utils import get_dict_ascii_tree, report_filename_part
+from .utils import get_dict_ascii_tree, is_rewrite_of, report_filename_part
 from .settings import Settings
 from .permutator import Permute
 
@@ -173,6 +173,44 @@ async def run_avatar_analysis(general_results, args, query_notify, logger) -> di
     if avatars and not groups:
         query_notify.info('No picture is shared between sites.')
     return avatar_summary_json(analysis)
+
+
+async def run_privacy_report(general_results, report_context, cf_bypass_config,
+                             query_notify, logger) -> str:
+    """Build the --privacy-report Markdown; returns it."""
+    from .privacy import analyze_exposure, checklist, render_markdown
+
+    posts, note = [], None
+    tiktok = next(
+        (data['status'].username for _, _, results in general_results
+         for site, data in results.items()
+         if site == 'TikTok' and data.get('status')
+         and data['status'].status == MaigretCheckStatus.CLAIMED),
+        None,
+    )
+    if tiktok and cf_bypass_config:
+        from .tiktok import fetch_tiktok_posts
+
+        query_notify.info(f'Reading the public posts of TikTok @{tiktok}...')
+        posts = await fetch_tiktok_posts(tiktok, cf_bypass_config, logger)
+        if not posts:
+            note = f'TikTok @{tiktok} was found, but its posts could not be read.'
+    elif tiktok:
+        note = (f'TikTok @{tiktok} was found; run with --cloudflare-bypass to include '
+                'its posts (TikTok blocks plain requests).')
+
+    audit = analyze_exposure(
+        general_results, avatars=report_context.get('avatars'),
+        tiktok_posts=posts, tiktok_note=note,
+    )
+    items = checklist(audit)
+    query_notify.info(
+        f"Privacy audit: {len(audit['accounts'])} account(s), "
+        f"{sum(1 for i in items if i['severity'] == 'high')} high-priority issue(s)."
+    )
+    for item in items[:5]:
+        query_notify.warning(item['text'], symbol='!' if item['severity'] == 'high' else '-')
+    return render_markdown(audit, report_context['username'])
 
 
 def setup_arguments_parser(settings: Settings):
@@ -293,6 +331,16 @@ def setup_arguments_parser(settings: Settings):
         default=False,
         help="Open MAIGRET.2, the menu-driven interface (use the flag on its "
         "own; also available as the maigret2 command).",
+    )
+    parser.add_argument(
+        "--privacy-report",
+        action="store_true",
+        dest="privacy_report",
+        default=False,
+        help="Privacy self-audit for your own usernames: what the found accounts "
+        "expose and how they link together, with a checklist of what to lock down. "
+        "With --cloudflare-bypass it also lists your TikTok posts' metadata. "
+        "Writes report_USERNAME_privacy.md.",
     )
     parser.add_argument(
         "--avatars",
@@ -1239,7 +1287,15 @@ async def main():
         general_results.append((username, id_type, results))
 
         if recursive_search_enabled:
-            extracted_targets = list(_iter_result_ids(results, db))
+            extracted_targets = []
+            for value, value_type in _iter_result_ids(results, db):
+                if value_type == 'username' and is_rewrite_of(value, username):
+                    query_notify.info(
+                        f'Not following "{value}": it looks like a site rewrote '
+                        f'"{username}" and showed someone else\'s account.'
+                    )
+                    continue
+                extracted_targets.append((value, value_type))
             query_notify.warning(f'Extracted IDs: {dict(extracted_targets)}')
             targets.update(dict.fromkeys(extracted_targets))
 
@@ -1277,6 +1333,18 @@ async def main():
             with open(filename, 'w', encoding='utf-8') as f:
                 json.dump(summary, f, indent=2, ensure_ascii=False)
             query_notify.warning(f'Profile picture analysis saved in {filename}')
+
+        if args.privacy_report:
+            markdown = await run_privacy_report(
+                general_results, report_context, cf_bypass_config, query_notify, logger
+            )
+            filename = report_filepath_tpl.format(
+                username=report_filename_part(username.replace('/', '_')),
+                postfix='_privacy.md',
+            )
+            with open(filename, 'w', encoding='utf-8') as f:
+                f.write(markdown)
+            query_notify.warning(f'Privacy audit saved in {filename}')
 
         if args.html:
             username = username.replace('/', '_')

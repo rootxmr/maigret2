@@ -217,6 +217,56 @@ def generate_random_username():
     return ''.join(random.choices(string.ascii_lowercase, k=10))
 
 
+# Profile bios advertise other accounts as "👻 - name", "ig: name", "snap @name"
+# and so on; that is often the only link between someone's handles.
+_BIO_PLATFORM_HINTS = (
+    '\U0001F47B',  # ghost: Snapchat
+    '\U0001F4F8', '\U0001F4F7',  # cameras: Instagram
+    r'\bsc\b', r'\bsnap(?:chat)?\b', r'\big\b', r'\binsta(?:gram)?\b',
+    r'\btt\b', r'\btik ?tok\b', r'\btwitter\b', r'\byt\b', r'\byoutube\b',
+    r'\btwitch\b', r'\bdiscord\b', r'\bkik\b', r'\btelegram\b', r'\btg\b',
+    r'\bthreads\b', r'\broblox\b', r'\bspotify\b',
+)
+_BIO_HANDLE = r'@?([A-Za-z0-9][A-Za-z0-9._-]{1,29}[A-Za-z0-9_])'
+_BIO_HINTED = re.compile(
+    r'(?:' + '|'.join(_BIO_PLATFORM_HINTS) + r')[\s:\-\u2013\u2014|\u2022>=~/]*' + _BIO_HANDLE,
+    re.IGNORECASE,
+)
+# A bare @mention, but not the middle of an email address.
+_BIO_MENTION = re.compile(r'(?<![\w.])@([A-Za-z0-9_][A-Za-z0-9._]{1,29}[A-Za-z0-9_])')
+BIO_FIELDS = ('bio', 'description', 'about', 'signature', 'status', 'headline', 'summary')
+
+
+def extract_bio_handles(text: Any) -> List[str]:
+    """Handles another account is advertised under in free profile text."""
+    if not isinstance(text, str) or not text:
+        return []
+    found = [m.group(1) for m in _BIO_HINTED.finditer(text)]
+    found += [m.group(1) for m in _BIO_MENTION.finditer(text)]
+    handles: List[str] = []
+    for handle in found:
+        if len(handle) >= 3 and is_plausible_username(handle) and handle not in handles:
+            handles.append(handle)
+    return handles
+
+
+def _bare(name: str) -> str:
+    return re.sub(r'[^0-9a-z]', '', name.casefold())
+
+
+def is_rewrite_of(candidate: str, username: str) -> bool:
+    """Whether `candidate` is just a site's rewrite of `username`.
+
+    Sites that can't store a name like "dexta.2026" often strip or cut it
+    and show the account of whoever owns the result ("Dexta"). Searching that
+    name as a lead jumps to a stranger and everyone sharing their handle.
+    """
+    if candidate.casefold() == username.casefold():
+        return False
+    a, b = _bare(candidate), _bare(username)
+    return bool(a) and len(a) <= len(b) and b.startswith(a)
+
+
 def is_plausible_username(value: Any) -> bool:
     """Reject obviously non-username strings extracted from sites' identity data.
 

@@ -26,6 +26,7 @@ DEFAULT_ARGS: Dict[str, Any] = {
     'disable_extracting': False,
     'disable_recursive_search': False,
     'avatars': False,
+    'privacy_report': False,
     'interactive': False,
     'enrich': False,
     'folderoutput': 'reports',

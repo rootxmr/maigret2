@@ -183,6 +183,7 @@ class ScanOptions:
     print_errors: bool = False
     print_not_found: bool = False
     verbose: bool = False
+    privacy_report: bool = False
     recursion: bool = True
     folder: Optional[str] = None
 
@@ -224,6 +225,8 @@ class ScanOptions:
             args.append('--print-not-found')
         if self.verbose:
             args.append('-v')
+        if self.privacy_report:
+            args.append('--privacy-report')
         if not self.recursion:
             args.append('--no-recursion')
         if self.folder:
@@ -580,7 +583,8 @@ class Interface:
 
     def _detail_label(self, opts: ScanOptions) -> str:
         on = [n for n, v in (('confidence', opts.confidence), ('errors', opts.print_errors),
-                             ('not-found', opts.print_not_found), ('verbose', opts.verbose)) if v]
+                             ('not-found', opts.print_not_found), ('verbose', opts.verbose),
+                             ('privacy', opts.privacy_report)) if v]
         return self.value(', '.join(on), Fore.GREEN) if on else self.p.c('standard', Style.DIM)
 
     def submenu(self, title: str, rows: List[str]) -> str:
@@ -695,6 +699,7 @@ class Interface:
             ('print_errors', 'Show blocked / failed checks', '--print-errors'),
             ('print_not_found', 'Show sites without the user', '--print-not-found'),
             ('verbose', 'Verbose statistics', '-v'),
+            ('privacy_report', 'Privacy self-audit report', '--privacy-report'),
         ]
         while True:
             rows = []
@@ -730,6 +735,7 @@ class Interface:
         # descriptions fit the panel: at most 48 characters
         entries = [
             ('--avatars', 'match profile pictures; reverse image search'),
+            ('--privacy-report', 'self-audit: what your accounts expose'),
             ('--enrich', 'query extra APIs of found profiles'),
             ('--proxy URL', 'route every request via HTTP/SOCKS proxy'),
             ('--cloudflare-bypass', 'use local FlareSolverr on protected sites'),

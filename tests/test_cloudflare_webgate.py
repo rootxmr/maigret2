@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from unittest.mock import Mock
 import pytest
+from werkzeug import Response
 
 from maigret.checking import (
     CloudflareWebgateChecker,
@@ -210,7 +211,7 @@ async def test_session_is_scoped_per_host(httpserver):
         return {"status": "ok", "solution": {"status": 200, "response": "", "url": "x"}}
 
     httpserver.expect_request("/v1", method="POST").respond_with_handler(handler)
-    config = {"modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1")}]}
+    config = {"reuse_sessions": True, "modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1")}]}
     c = CloudflareWebgateChecker(logger=Mock(), config=config)
 
     c.prepare(url="https://patreon.com/foo", timeout=5)
@@ -235,7 +236,7 @@ async def test_flaresolverr_request_body_shape(httpserver):
         return {"status": "ok", "solution": {"status": 200, "response": "", "url": "x"}}
 
     httpserver.expect_request("/v1", method="POST").respond_with_handler(handler)
-    config = {"modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1")}]}
+    config = {"reuse_sessions": True, "modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1")}]}
     c = CloudflareWebgateChecker(logger=Mock(), config=config)
     c.prepare(url="https://site/page", headers={"User-Agent": "test-ua/1.0"}, timeout=5)
     await c.check()
@@ -315,10 +316,11 @@ def test_webgate_budget_covers_every_module_in_turn():
             {"name": "cbfs", "method": "url_rewrite", "url": "http://y/?url={url}"},
         ],
     }
-    # FlareSolverr: 60s solve budget + 5s overhead; url_rewrite: --timeout
-    assert CloudflareWebgateChecker.max_duration(config, 30) == 65 + 30
+    # FlareSolverr: 60s solve budget + 5s overhead, plus a challenge retry
+    # (5s wait + 15s overhead); url_rewrite: --timeout
+    assert CloudflareWebgateChecker.max_duration(config, 30) == 65 + 20 + 30
     config["modules"][0]["max_timeout_ms"] = 10000
-    assert CloudflareWebgateChecker.max_duration(config, 30) == 30 + 30
+    assert CloudflareWebgateChecker.max_duration(config, 30) == 30 + 20 + 30
 
 
 def test_only_protected_sites_go_through_the_webgate():
@@ -331,3 +333,26 @@ def test_only_protected_sites_go_through_the_webgate():
     assert site_needs_webgate(protected, config)
     assert not site_needs_webgate(plain, config)
     assert not site_needs_webgate(protected, None)
+
+
+@pytest.mark.asyncio
+async def test_non_cloudflare_challenge_is_retried_with_a_wait(httpserver):
+    """FlareSolverr returns other vendors' JS challenge pages (TikTok's
+    SlardarWAF) as-is; asking again with waitInSeconds lets them solve."""
+    bodies = []
+
+    def solver(request):
+        body = request.get_json()
+        bodies.append(body)
+        page = '"nickname":"alice"' if body.get("waitInSeconds") else '<script>SlardarWAF</script>'
+        return Response(json.dumps({"status": "ok", "solution": {"status": 200, "response": page}}),
+                        content_type="application/json")
+
+    httpserver.expect_request("/v1", method="POST").respond_with_handler(solver)
+    c = CloudflareWebgateChecker(logger=Mock(), config={
+        "modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1")}]})
+    c.prepare(url="https://www.tiktok.com/@alice", timeout=5)
+    body, status, err = await c.check()
+
+    assert err is None and '"nickname"' in body
+    assert [b.get("waitInSeconds") for b in bodies] == [None, 5]

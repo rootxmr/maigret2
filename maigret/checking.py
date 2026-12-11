@@ -36,7 +36,13 @@ from .errors import CheckError
 from .executors import AsyncioQueueGeneratorExecutor
 from .result import MaigretCheckResult, MaigretCheckStatus, KeywordMatchStatus, SiteResult
 from .sites import MaigretDatabase, MaigretSite
-from .utils import ascii_data_display, get_random_user_agent, is_plausible_username
+from .utils import (
+    BIO_FIELDS,
+    ascii_data_display,
+    extract_bio_handles,
+    get_random_user_agent,
+    is_plausible_username,
+)
 
 
 _DNS_ERROR_MARKERS = (
@@ -609,6 +615,11 @@ class CloudflareWebgateChecker(CheckerBase):
         # ends, and a cap on simultaneous solves (see prepare_webgate_run).
         self._sessions: Optional[Set[Tuple[str, str]]] = config.get('_sessions')
         self._semaphore: Optional[asyncio.Semaphore] = config.get('_semaphore')
+        # Off by default: a named session is a Chrome instance FlareSolverr
+        # keeps running, and a long scan piles up hundreds of them (each with
+        # its own profile on disk). Without one, FlareSolverr opens a
+        # temporary browser for the request and closes it right after.
+        self._reuse_sessions = bool(config.get('reuse_sessions', False))
         self.url = None
         self.headers = None
         self.allow_redirects = True
@@ -648,10 +659,25 @@ class CloudflareWebgateChecker(CheckerBase):
             return max(int(timeout), max_timeout_ms / 1000 + 5)
         return timeout
 
+    @staticmethod
+    def challenge_wait(module: Dict[str, Any]) -> int:
+        """Seconds to keep a non-Cloudflare challenge page open on a retry."""
+        return int(module.get('challenge_wait_seconds', 5))
+
     @classmethod
     def max_duration(cls, config: Dict[str, Any], timeout) -> float:
-        """Longest check() can legitimately take: modules run one after another."""
-        return sum(cls.module_timeout(m, timeout) for m in config.get('modules', []))
+        """Longest check() can legitimately take: modules run one after another.
+
+        A FlareSolverr module may ask twice when the first answer is another
+        vendor's challenge stub; that stub comes back fast, so the retry is
+        budgeted as its wait plus overhead rather than a second full timeout.
+        """
+        total = 0.0
+        for m in config.get('modules', []):
+            total += cls.module_timeout(m, timeout)
+            if m.get('method', 'json_api') == 'json_api':
+                total += cls.challenge_wait(m) + 15
+        return total
 
     async def check(self) -> Tuple[Optional[str], int, Optional[CheckError]]:
         async with self._semaphore or contextlib.nullcontext():
@@ -728,8 +754,9 @@ class CloudflareWebgateChecker(CheckerBase):
             "cmd": cmd,
             "url": self.url,
             "maxTimeout": max_timeout_ms,
-            "session": self.session_id,
         }
+        if self._reuse_sessions:
+            body["session"] = self.session_id
 
         proxy = module.get('proxy')
         if isinstance(proxy, str) and proxy:
@@ -745,35 +772,30 @@ class CloudflareWebgateChecker(CheckerBase):
             )
 
         timeout = self.module_timeout(module, self.timeout)
-        if self._sessions is not None:
+        if self._reuse_sessions and self._sessions is not None:
             # FlareSolverr creates a named session on first use and keeps its
             # Chrome running until told otherwise.
             self._sessions.add((endpoint, self.session_id))
 
-        try:
-            async with ClientSession() as session:
-                async with session.post(
-                    endpoint, json=body, timeout=timeout
-                ) as resp:
-                    if resp.status >= 500:
-                        return None, 0, CheckError(
-                            "Webgate", f"FlareSolverr {resp.status}"
-                        )
-                    data = await resp.json()
-        except (ClientConnectorError, ServerDisconnectedError) as e:
-            return None, 0, CheckError("Webgate unreachable", str(e))
-        except asyncio.TimeoutError:
-            return None, 0, CheckError("Webgate timeout", endpoint)
-        except Exception as e:
-            self.logger.debug(e, exc_info=True)
-            return None, 0, CheckError("Webgate", str(e))
+        result = await self._flaresolverr_request(endpoint, body, timeout)
+        if isinstance(result, CheckError):
+            return None, 0, result
+        upstream_status, response_text = result
 
-        if data.get("status") != "ok":
-            return None, 0, CheckError("Webgate", data.get("message", "unknown"))
-
-        solution = data.get("solution") or {}
-        upstream_status = int(solution.get("status") or 0)
-        response_text = solution.get("response") or ""
+        # FlareSolverr only waits out Cloudflare's challenge. Other vendors'
+        # JS challenges (TikTok's SlardarWAF) come back as the stub page;
+        # left open a few seconds, the browser solves them by itself.
+        challenge = errors.detect(response_text) if response_text else None
+        if challenge is not None and challenge.type in WEBGATE_FALLBACK_ERRORS:
+            body["waitInSeconds"] = self.challenge_wait(module)
+            self.logger.info(
+                f"Webgate got a {challenge.desc} page for {self.url}; "
+                f"retrying with a {body['waitInSeconds']}s wait"
+            )
+            result = await self._flaresolverr_request(endpoint, body, timeout)
+            if isinstance(result, CheckError):
+                return None, 0, result
+            upstream_status, response_text = result
 
         # Diagnostic: warn if FlareSolverr returned the CF challenge page
         # itself (challenge not fully solved) rather than the real content.
@@ -793,6 +815,29 @@ class CloudflareWebgateChecker(CheckerBase):
             f"body_len={len(response_text)}"
         )
         return response_text, upstream_status, None
+
+    async def _flaresolverr_request(self, endpoint, body, timeout):
+        """POST one command to FlareSolverr: (status, html) or a CheckError."""
+        try:
+            async with ClientSession() as session:
+                async with session.post(
+                    endpoint, json=body, timeout=timeout
+                ) as resp:
+                    if resp.status >= 500:
+                        return CheckError("Webgate", f"FlareSolverr {resp.status}")
+                    data = await resp.json()
+        except (ClientConnectorError, ServerDisconnectedError) as e:
+            return CheckError("Webgate unreachable", str(e))
+        except asyncio.TimeoutError:
+            return CheckError("Webgate timeout", endpoint)
+        except Exception as e:
+            self.logger.debug(e, exc_info=True)
+            return CheckError("Webgate", str(e))
+
+        if data.get("status") != "ok":
+            return CheckError("Webgate", data.get("message", "unknown"))
+        solution = data.get("solution") or {}
+        return int(solution.get("status") or 0), solution.get("response") or ""
 
     async def _check_url_rewrite(
         self, module: Dict[str, Any]
@@ -1123,6 +1168,10 @@ def format_payload(value: Any, username: str) -> Any:
 
 
 WEBGATE_MAX_CONCURRENCY_DEFAULT = 4
+# A plain request answered with one of these gets one more try through the
+# webgate when the bypass is on, whatever protection the database records
+# for the site: TikTok, for one, serves a WAF challenge the DB doesn't tag.
+WEBGATE_FALLBACK_ERRORS = ('Bot protection', 'Captcha', 'Access denied')
 # Longest any protected site may wait for its turn plus its own solve.
 WEBGATE_BUDGET_CAP = 600.0
 
@@ -1221,7 +1270,9 @@ def make_site_result(
     # 2. curl_cffi for sites requiring TLS impersonation.
     # 3. Default protocol-specific checker (aiohttp).
     cf_bypass = options.get("cloudflare_bypass")
-    needs_webgate = site_needs_webgate(site, cf_bypass)
+    needs_webgate = site_needs_webgate(site, cf_bypass) or (
+        bool(cf_bypass) and bool(kwargs.get('force_webgate'))
+    )
     needs_impersonation = 'tls_fingerprint' in site.protection
 
     if needs_webgate:
@@ -1356,7 +1407,8 @@ async def check_site_for_username(
 ) -> Tuple[str, SiteResult]:
     keywords = kwargs.get('keywords')
     default_result = make_site_result(
-        site, username, options, logger, retry=kwargs.get('retry'), keywords=keywords
+        site, username, options, logger, retry=kwargs.get('retry'), keywords=keywords,
+        force_webgate=kwargs.get('force_webgate'),
     )
     if default_result.get("status"):
         query_notify.update(default_result["status"], site.similar_search)
@@ -1460,6 +1512,24 @@ async def debug_ip_request(checker, logger):
         logger.debug(f"My IP is: {ip.strip()}")
     else:
         logger.debug(f"IP requesting {check_error.type}: {check_error.desc}")
+
+
+def blocked_sites(results: Dict[str, SiteResult], site_dict, cf_bypass) -> List[str]:
+    """Sites whose plain request was refused by bot protection and that did
+    not already go through the webgate."""
+    blocked = []
+    for sitename, r in results.items():
+        status = r.get('status')
+        error = status.error if status else None
+        site = site_dict.get(sitename)
+        if (
+            error is not None
+            and error.type in WEBGATE_FALLBACK_ERRORS
+            and site is not None
+            and not site_needs_webgate(site, cf_bypass)
+        ):
+            blocked.append(sitename)
+    return blocked
 
 
 def get_failed_sites(results: Dict[str, SiteResult]) -> List[str]:
@@ -1635,6 +1705,9 @@ async def maigret(
 
     try:
         attempts = retries + 1
+        # Sites a plain request couldn't get past, retried once via webgate.
+        force_webgate: Set[str] = set()
+        fallback_budget = 0.0
         while attempts:
             tasks_dict = {}
 
@@ -1657,7 +1730,10 @@ async def maigret(
                     'retry': retries - attempts + 1,
                     'keywords': keywords,
                 }
-                if site_needs_webgate(site, cloudflare_bypass):
+                if sitename in force_webgate:
+                    task_kwargs['force_webgate'] = True
+                    task_kwargs['executor_timeout'] = fallback_budget
+                elif site_needs_webgate(site, cloudflare_bypass):
                     # A solver may take far longer than --timeout (FlareSolverr
                     # allows 60s by default); cutting it off at the usual
                     # deadline reported every slow solve as a failed request.
@@ -1705,6 +1781,22 @@ async def maigret(
             # rerun for failed sites
             sites = get_failed_sites(dict(cur_results))
             attempts -= 1
+
+            if cloudflare_bypass and not force_webgate:
+                blocked = blocked_sites(dict(cur_results), site_dict, cloudflare_bypass)
+                if blocked:
+                    force_webgate = set(blocked)
+                    rounds = max(math.ceil(len(blocked) / cloudflare_bypass['_limit']), 1)
+                    fallback_budget = min(
+                        CloudflareWebgateChecker.max_duration(cloudflare_bypass, timeout) * rounds,
+                        WEBGATE_BUDGET_CAP,
+                    ) + 0.5
+                    query_notify.warning(
+                        f'Retrying {len(blocked)} blocked site(s) through the Cloudflare bypass...'
+                    )
+                    sites = sorted(set(sites) | force_webgate)
+                    attempts = max(attempts, 1)
+                    continue
 
             if not sites:
                 break
@@ -2280,6 +2372,9 @@ def parse_usernames(extracted_ids_data, logger) -> Dict:
                             )
             except Exception as e:
                 logger.warning(e)
+        elif k in BIO_FIELDS:
+            for handle in extract_bio_handles(v):
+                new_usernames.setdefault(handle, "username")
         elif k in SUPPORTED_IDS:
             # an extractor field that is present but empty is not a target
             if v is None or (isinstance(v, str) and not v.strip()):

@@ -32,7 +32,7 @@ def _protected_site(name):
 
 
 @pytest.mark.asyncio
-async def test_search_destroys_every_session_it_opened(httpserver):
+async def test_reused_sessions_are_destroyed_after_the_search(httpserver):
     commands = []
 
     def solver(request):
@@ -47,6 +47,7 @@ async def test_search_destroys_every_session_it_opened(httpserver):
     httpserver.expect_request("/v1", method="POST").respond_with_handler(solver)
     config = {
         "trigger_protection": ["cf_js_challenge"],
+        "reuse_sessions": True,
         "modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1"),
                      "max_timeout_ms": 5000}],
     }
@@ -96,3 +97,30 @@ async def test_solves_are_capped_per_search():
         CloudflareWebgateChecker._check_modules = original
 
     assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_by_default_no_session_is_kept_open(httpserver):
+    """Without session reuse FlareSolverr closes the browser after each
+    request, so nothing accumulates during a long scan."""
+    commands = []
+
+    def solver(request):
+        body = json.loads(request.data)
+        commands.append(body)
+        return Response(json.dumps({"status": "ok", "solution": {
+            "status": 200, "response": "profile of alice"}}), content_type="application/json")
+
+    httpserver.expect_request("/v1", method="POST").respond_with_handler(solver)
+    config = {
+        "trigger_protection": ["cf_js_challenge"],
+        "modules": [{"name": "fs", "method": "json_api", "url": httpserver.url_for("/v1"),
+                     "max_timeout_ms": 5000}],
+    }
+    await search(
+        username="alice", site_dict={"Alpha": _protected_site("Alpha")},
+        logger=logging.getLogger("test"), query_notify=Mock(), timeout=5,
+        no_progressbar=True, cloudflare_bypass=config, is_parsing_enabled=False,
+    )
+    assert [c["cmd"] for c in commands] == ["request.get"]
+    assert "session" not in commands[0]
